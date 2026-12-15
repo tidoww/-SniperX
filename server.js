@@ -128,6 +128,9 @@ function startDerivForClient(license) {
   c.ws = ws;
 
   ws.on('open', () => {
+    c.retries = 0;
+    clearInterval(c.pingTimer);
+    c.pingTimer = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ ping: 1 })); }, 25000);
     logActivity(license, 'Connected to Deriv ✅');
     // Authorize if token exists
     if (c.deriv_token) {
@@ -142,7 +145,13 @@ function startDerivForClient(license) {
   });
 
   ws.on('message', (data) => {
-    const msg = JSON.parse(data);
+    let msg; try { msg = JSON.parse(data); } catch { return; }
+    if (msg.error) {
+      logActivity(license, `Deriv Error: ${msg.error.message} (${msg.error.code})`);
+      if (['InvalidToken','AuthorizationRequired','PermissionDenied'].includes(msg.error.code)) { c.bad_token = true; c.bot_running = false; c.status = 'TOKEN ERROR'; ws.close(); }
+      return;
+    }
+    if (msg.msg_type === 'ping') return;
     if (msg.msg_type === 'authorize') {
       c.balance = msg.authorize.balance;
       c.currency = msg.authorize.currency;
@@ -177,10 +186,14 @@ function startDerivForClient(license) {
   });
 
   ws.on('close', () => {
+    clearInterval(c.pingTimer);
     c.ws = null;
-    c.status = 'OFFLINE';
-    logActivity(license, 'Deriv disconnected - Reconnecting in 5s...');
-    setTimeout(() => { if (c.bot_running) startDerivForClient(license); }, 5000);
+    if (c.bad_token) { logActivity(license, 'Stopped: Deriv token rejected. Create a token with Read + Trade and reconnect.'); return; }
+    c.status = 'RECONNECTING';
+    c.retries = (c.retries || 0) + 1;
+    const wait = Math.min(60000, 2000 * 2 ** Math.min(c.retries, 5));
+    logActivity(license, `Deriv disconnected - Reconnecting in ${Math.round(wait/1000)}s...`);
+    setTimeout(() => { if (!c.ws) startDerivForClient(license); }, wait);
   });
   ws.on('error', (e) => console.log('WS error', e.message));
 }
@@ -270,7 +283,7 @@ app.post('/check-license', async (req,res)=>{
 app.post('/connect-deriv', async (req,res)=>{
   const { license_key, deriv_token, symbol } = req.body;
   if (!clients[license_key]) clients[license_key] = { license: license_key, balance: 0, profit_today: 0, daily_loss: 0, status: 'OFFLINE', bot_running: false, activity: [], trades: [], ticks: [], symbol: symbol||'R_100' };
-  clients[license_key].deriv_token = deriv_token;
+  clients[license_key].deriv_token = deriv_token; clients[license_key].bad_token = false; if (clients[license_key].ws) { try { clients[license_key].ws.close(); } catch {} }
   if (symbol) clients[license_key].symbol = symbol;
   startDerivForClient(license_key);
   res.json({ success: true, message: 'Connecting to Deriv...' });
